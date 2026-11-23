@@ -9,6 +9,7 @@ import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 
 public class ClientHandler implements Runnable {
 
@@ -21,6 +22,13 @@ public class ClientHandler implements Runnable {
     public ClientHandler(Socket c) {
         this.socket = c;
     }
+    String tipoFile;
+    String Versione = "ARCH/1.0";
+    String[][] TIPI = {
+        {"txt", "text/plain; charset=utf-8"},
+        {"md",  "text/markdown; charset=utf-8"},
+        {"csv", "text/csv; charset=utf-8"},
+    };
 
     @Override
     public void run() {
@@ -28,14 +36,27 @@ public class ClientHandler implements Runnable {
             out = new PrintWriter(new OutputStreamWriter(socket.getOutputStream(), StandardCharsets.UTF_8), true);
             in = new BufferedReader(new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
             String s = in.readLine();
-            if(s.split(" ")[0].equals("LEGGI")){
-                String nFile = s.split(" ")[1];
-                formaTipo(nFile);
+            String parti[] = s.split(" ");
+            if(parti[0].equals("LEGGI") && parti.length == 3 ){
+                String Nome = (String) parti[1];
+                System.out.println(parti[2]);
+                System.out.println(Versione);
+                if(parti[2].equals(Versione)){
+                    if(Nome.contains("/")){
+                        String nFile = Nome.split("/")[1];
+                        formaTipo(nFile);
+                    }else{
+                        out.println(Versione + " 400 BADR EQUEST");
+                    }
+                }else{
+                    out.println(Versione + " 505 Version Not Supported");
+                }
+               
                 
+            }else{
+                out.println(Versione + " 501 Not Implemented");
             }
-            if (presente) {
-                return;
-            }
+            
         }catch(Exception e){
             System.out.println(e);
         }
@@ -44,14 +65,15 @@ public class ClientHandler implements Runnable {
 
 private void leggiFile(){
     try{
+        byte[] dati = Files.readAllBytes(file.toPath());
+        String contenuto = new String(dati, StandardCharsets.UTF_8);
         
-        BufferedReader lettoreFile = new BufferedReader(new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8));
-      
-
-        String riga;
-        while ((riga = lettoreFile.readLine()) != null) {
-            out.println(riga);
-        }
+        out.println(Versione + " 200 OK");
+        stampatipi();
+        
+        out.println("Content-length: " + dati.length);
+        out.println(contenuto);
+        
     } catch (IOException e) {
         // Gestite l'errore distinguendo se lo stato è già stato inviato.
     }
@@ -59,32 +81,35 @@ private void leggiFile(){
 
 
 
-private void formaTipo(String nfile){
-    String filetxt = nfile + ".txt";
-    File f = new File(cartella , filetxt);
-    if(f.isFile()){
-          out.println("OK FILE");
-        out.println("TYPE TXT");
-      
-        
-    }else if(f.isFile()){
-        filetxt = nfile + ".md";
-          out.println("OK FILE");
-        out.println("TYPE MD");
-  
-    } else if(f.isFile()){
-        filetxt = nfile + ".csv";
-          out.println("OK FILE");
-        out.println("TYPE MD");
-       
-    }else{
-        out.println("ERR");
+private void formaTipo(String nfile) {
+    File fTxt = new File(cartella, nfile + ".txt");
+    File fMd  = new File(cartella, nfile + ".md");
+    File fCsv = new File(cartella, nfile + ".csv");
+
+    if (fTxt.isFile()) {
+        tipoFile = "txt";
+        this.file = fTxt;
+    } else if (fMd.isFile()) {
+        tipoFile = "md";
+        this.file = fMd;
+    } else if (fCsv.isFile()) {
+        tipoFile = "csv";
+        this.file = fCsv;
+    } else {
+        out.println(Versione + " 404 Not Found");
         return;
     }
-        this.file =  f;
-        leggiFile();
-    return;
+    leggiFile();
 }
   
+    public void stampatipi(){
+        for(int i = 0; i <= 2; i++){
+            if(TIPI[i][0].equals(tipoFile)){
+                out.println("Content-Text: "+TIPI[i][1]);
+                return;
+            }
+        }
+      
+    }
 
 }
