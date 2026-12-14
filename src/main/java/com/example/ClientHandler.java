@@ -1,5 +1,5 @@
 import java.io.*;
-import java.net.*;
+import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.time.*;
@@ -7,48 +7,46 @@ import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
 import java.util.*;
 
-public class GestoreClient extends Thread {
+public class GestoreRichiesta extends Thread {
 
-    private static final String[][] TIPI = {
-        {"txt",  "text/plain; charset=utf-8"},
-        {"md",   "text/markdown; charset=utf-8"},
-        {"csv",  "text/csv; charset=utf-8"},
-        {"html", "text/html; charset=utf-8"}
-    };
+    private static final Map<String, String> FORMATI = Map.of(
+        "txt",  "text/plain; charset=utf-8",
+        "md",   "text/markdown; charset=utf-8",
+        "csv",  "text/csv; charset=utf-8",
+        "html", "text/html; charset=utf-8"
+    );
 
-    private Socket socket;
-    private File dirDocumenti;
+    private static final DateTimeFormatter DATA_HTTP = DateTimeFormatter.RFC_1123_DATE_TIME;
 
-    public GestoreClient(Socket socket, File dirDocumenti) {
-        this.socket = socket;
-        this.dirDocumenti = dirDocumenti;
+    private final Socket client;
+    private final File root;
+
+    public GestoreRichiesta(Socket client, File root) {
+        this.client = client;
+        this.root = root;
     }
 
     @Override
     public void run() {
-        try (Socket s = this.socket) {
-            gestisci();
+        try (Socket s = this.client) {
+            elabora();
         } catch (IOException e) {
-            System.err.println("Errore connessione: " + e.getMessage());
+            System.err.println("Errore socket: " + e.getMessage());
         }
     }
 
-    private void gestisci() throws IOException {
-        BufferedReader in = new BufferedReader(
-                new InputStreamReader(socket.getInputStream(), StandardCharsets.UTF_8));
-        OutputStream outStream = socket.getOutputStream();
-        PrintWriter out = new PrintWriter(
-                new OutputStreamWriter(outStream, StandardCharsets.UTF_8), false);
+    private void elabora() throws IOException {
+        BufferedReader in = new BufferedReader(new InputStreamReader(client.getInputStream(), StandardCharsets.UTF_8));
+        OutputStream rawOut = client.getOutputStream();
+        PrintWriter out = new PrintWriter(new OutputStreamWriter(rawOut, StandardCharsets.UTF_8), false);
 
-        String primaRiga = in.readLine();
-        if (primaRiga == null) {
-            return;
-        }
-        System.out.println(primaRiga);
+        String requestLine = in.readLine();
+        if (requestLine == null || requestLine.isBlank()) return;
+        System.out.println(requestLine);
 
-        HashMap<String, String> headers = new HashMap<>();
+        Map<String, String> header = new HashMap<>();
         boolean fineHeader = false;
-        boolean headerErrato = false;
+        boolean malformato = false;
 
         String riga;
         while ((riga = in.readLine()) != null) {
@@ -57,209 +55,175 @@ public class GestoreClient extends Thread {
                 fineHeader = true;
                 break;
             }
-            int pos = riga.indexOf(':');
-            if (pos <= 0) {
-                headerErrato = true;
+            int sep = riga.indexOf(':');
+            if (sep <= 0) {
+                malformato = true;
             } else {
-                String chiave = riga.substring(0, pos).trim().toLowerCase();
-                String valore = riga.substring(pos + 1).trim();
-                headers.put(chiave, valore);
+                header.put(riga.substring(0, sep).trim().toLowerCase(), riga.substring(sep + 1).trim());
             }
         }
 
-        if (!fineHeader) {
+        if (!fineHeader) return;
+        if (header.containsKey("user-agent")) {
+            System.out.println("User-Agent: " + header.get("user-agent"));
+        }
+
+        String[] pezzi = requestLine.trim().split("\\s+");
+        if (malformato || pezzi.length != 3) {
+            mandaErrore(out, rawOut, 400, "Bad Request", "Richiesta non valida");
             return;
         }
 
-        if (headers.containsKey("user-agent")) {
-            System.out.println("User-Agent: " + headers.get("user-agent"));
-        }
+        String metodo = pezzi[0];
+        String path = pezzi[1];
+        String proto = pezzi[2];
 
-        if (headerErrato || primaRiga.trim().isEmpty()) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Richiesta non valida");
+        if (!path.startsWith("/") || !proto.startsWith("HTTP/")) {
+            mandaErrore(out, rawOut, 400, "Bad Request", "Percorso o protocollo errato");
+            return;
+        }
+        if (!proto.equals("HTTP/1.0") && !proto.equals("HTTP/1.1")) {
+            mandaErrore(out, rawOut, 505, "Version Not Supported", "Versione HTTP non supportata");
+            return;
+        }
+        if (!pathValido(path)) {
+            mandaErrore(out, rawOut, 400, "Bad Request", "Percorso non ammesso");
             return;
         }
 
-        String[] parti = primaRiga.trim().split("\\s+");
-        if (parti.length != 3) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Formato richiesta errato");
-            return;
-        }
-
-        String comando = parti[0];
-        String risorsa = parti[1];
-        String versione = parti[2];
-
-        if (!risorsa.startsWith("/") || !versione.startsWith("HTTP/")) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Risorsa o versione non valida");
-            return;
-        }
-
-        if (!versione.equals("HTTP/1.0") && !versione.equals("HTTP/1.1")) {
-            inviaErrore(out, outStream, 505, "Version Not Supported", "Versione HTTP non supportata");
-            return;
-        }
-
-        if (!controllaPercorso(risorsa)) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Percorso non ammesso");
-            return;
-        }
-
-        switch (comando) {
-            case "GET":
-                gestisciLettura(out, outStream, risorsa, headers, false);
-                break;
-            case "HEAD":
-                gestisciLettura(out, outStream, risorsa, headers, true);
-                break;
-            case "PUT":
-                gestisciScrittura(in, out, outStream, risorsa, headers);
-                break;
-            default:
-                inviaErrore(out, outStream, 501, "Not Implemented", "Comando non supportato");
-                break;
+        switch (metodo) {
+            case "GET" -> leggi(out, rawOut, path, header, false);
+            case "HEAD" -> leggi(out, rawOut, path, header, true);
+            case "PUT" -> salva(in, out, rawOut, path, header);
+            default -> mandaErrore(out, rawOut, 501, "Not Implemented", "Metodo non supportato");
         }
     }
 
-    private boolean controllaPercorso(String risorsa) {
-        if (risorsa.equals("/")) {
-            return true;
-        }
-        if (risorsa.endsWith("/") || risorsa.contains("\\")) {
-            return false;
-        }
-        String[] segmenti = risorsa.split("/");
-        for (int i = 1; i < segmenti.length; i++) {
-            if (segmenti[i].isEmpty() || segmenti[i].contains(".") || segmenti[i].contains("\\")) {
-                return false;
-            }
+    private boolean pathValido(String path) {
+        if (path.equals("/")) return true;
+        if (path.endsWith("/") || path.contains("\\")) return false;
+
+        String[] parti = path.split("/");
+        for (int i = 1; i < parti.length; i++) {
+            if (parti[i].isEmpty() || parti[i].contains(".")) return false;
         }
         return true;
     }
 
-    private void gestisciLettura(PrintWriter out, OutputStream outStream,
-                                 String risorsa, HashMap<String, String> headers,
-                                 boolean soloHead) throws IOException {
-        File target = risorsa.equals("/") ? dirDocumenti : new File(dirDocumenti, risorsa.substring(1));
+    private void leggi(PrintWriter out, OutputStream rawOut, String path,
+                       Map<String, String> header, boolean soloHeader) throws IOException {
+        File target = path.equals("/") ? root : new File(root, path.substring(1));
 
         if (target.isDirectory()) {
-            inviaIndiceCartella(out, outStream, target, risorsa, soloHead);
+            mostraCartella(out, rawOut, target, path, soloHeader);
             return;
         }
 
-        String accept = headers.get("accept");
-        File fileScelto = null;
-        String mimeScelto = null;
-        boolean esisteAltroTipo = false;
+        String accept = header.get("accept");
+        File scelto = null;
+        String mime = null;
+        boolean altroFormato = false;
 
         if (accept == null || accept.contains("*/*")) {
-            for (int i = 0; i < TIPI.length; i++) {
-                File f = new File(target.getParentFile(), target.getName() + "." + TIPI[i][0]);
+            for (var entry : FORMATI.entrySet()) {
+                File f = new File(target.getParentFile(), target.getName() + "." + entry.getKey());
                 if (f.isFile()) {
-                    fileScelto = f;
-                    mimeScelto = TIPI[i][1];
+                    scelto = f;
+                    mime = entry.getValue();
                     break;
                 }
             }
         } else {
-            String[] preferenze = accept.split(",");
-            for (int i = 0; i < preferenze.length; i++) {
-                String mimeReq = pulisciTipo(preferenze[i]);
-                String ext = trovaEstensione(mimeReq);
+            for (String pref : accept.split(",")) {
+                String ext = estensioneDaMime(pulisciMime(pref));
                 if (ext != null) {
                     File f = new File(target.getParentFile(), target.getName() + "." + ext);
                     if (f.isFile()) {
-                        fileScelto = f;
-                        mimeScelto = trovaMime(ext);
+                        scelto = f;
+                        mime = FORMATI.get(ext);
                         break;
                     }
                 }
             }
-            if (fileScelto == null) {
-                for (int i = 0; i < TIPI.length; i++) {
-                    File f = new File(target.getParentFile(), target.getName() + "." + TIPI[i][0]);
-                    if (f.isFile()) {
-                        esisteAltroTipo = true;
+            if (scelto == null) {
+                for (String ext : FORMATI.keySet()) {
+                    if (new File(target.getParentFile(), target.getName() + "." + ext).isFile()) {
+                        altroFormato = true;
                         break;
                     }
                 }
             }
         }
 
-        if (fileScelto == null) {
-            if (esisteAltroTipo) {
-                inviaErrore(out, outStream, 406, "Not Acceptable", "Formato non disponibile");
+        if (scelto == null) {
+            if (altroFormato) {
+                mandaErrore(out, rawOut, 406, "Not Acceptable", "Formato non disponibile");
             } else {
-                inviaErrore(out, outStream, 404, "Not Found", "Il file \"" + risorsa + "\" non esiste.");
+                mandaErrore(out, rawOut, 404, "Not Found", "Il file \"" + path + "\" non esiste.");
             }
             return;
         }
 
-        DateTimeFormatter formatoData = DateTimeFormatter.RFC_1123_DATE_TIME;
-        long modMillis = fileScelto.lastModified();
-        String lastModified = formatoData.format(Instant.ofEpochMilli(modMillis).atZone(ZoneOffset.UTC));
+        long ultimaMod = scelto.lastModified();
+        String dataMod = DATA_HTTP.format(Instant.ofEpochMilli(ultimaMod).atZone(ZoneOffset.UTC));
 
-        if (headers.containsKey("if-modified-since")) {
+        if (header.containsKey("if-modified-since")) {
             try {
-                Instant dataClient = ZonedDateTime.parse(headers.get("if-modified-since"), formatoData).toInstant();
-                if (modMillis / 1000 <= dataClient.getEpochSecond()) {
-                    inviaRisposta(out, outStream, 304, "Not Modified", null, lastModified, new byte[0], true);
+                Instant dataClient = ZonedDateTime.parse(header.get("if-modified-since"), DATA_HTTP).toInstant();
+                if (ultimaMod / 1000 <= dataClient.getEpochSecond()) {
+                    rispondi(out, rawOut, 304, "Not Modified", null, dataMod, new byte[0], true);
                     return;
                 }
-            } catch (DateTimeParseException e) {
-            }
+            } catch (DateTimeParseException ignored) {}
         }
 
         try {
-            byte[] dati = Files.readAllBytes(fileScelto.toPath());
-            inviaRisposta(out, outStream, 200, "OK", mimeScelto, lastModified, dati, soloHead);
+            byte[] byteFile = Files.readAllBytes(scelto.toPath());
+            rispondi(out, rawOut, 200, "OK", mime, dataMod, byteFile, soloHeader);
         } catch (IOException e) {
-            inviaErrore(out, outStream, 500, "Internal Server Error", "Errore lettura file");
+            mandaErrore(out, rawOut, 500, "Internal Server Error", "Impossibile leggere il file");
         }
     }
 
-    private void inviaIndiceCartella(PrintWriter out, OutputStream outStream, File cartella,
-                                     String risorsa, boolean soloHead) throws IOException {
-        File index = new File(cartella, "index.html");
+    private void mostraCartella(PrintWriter out, OutputStream rawOut, File dir,
+                                String path, boolean soloHeader) throws IOException {
+        File index = new File(dir, "index.html");
         if (index.isFile()) {
-            byte[] dati = Files.readAllBytes(index.toPath());
-            String lastMod = DateTimeFormatter.RFC_1123_DATE_TIME.format(
-                    Instant.ofEpochMilli(index.lastModified()).atZone(ZoneOffset.UTC));
-            inviaRisposta(out, outStream, 200, "OK", "text/html; charset=utf-8", lastMod, dati, soloHead);
+            String dataMod = DATA_HTTP.format(Instant.ofEpochMilli(index.lastModified()).atZone(ZoneOffset.UTC));
+            rispondi(out, rawOut, 200, "OK", "text/html; charset=utf-8", dataMod, Files.readAllBytes(index.toPath()), soloHeader);
             return;
         }
 
-        File[] elementi = cartella.listFiles();
-        if (elementi == null) {
-            inviaErrore(out, outStream, 500, "Internal Server Error", "Errore lettura cartella");
+        File[] lista = dir.listFiles();
+        if (lista == null) {
+            mandaErrore(out, rawOut, 500, "Internal Server Error", "Errore lettura cartella");
             return;
         }
-        Arrays.sort(elementi);
+        Arrays.sort(lista);
 
-        String base = risorsa.equals("/") ? "" : risorsa;
-        StringBuilder html = new StringBuilder();
-        html.append("<!DOCTYPE html><html><head><meta charset=\"utf-8\">");
-        html.append("<title>Archivio ").append(risorsa).append("</title></head><body>\n");
-        html.append("  <h1>Archivio ").append(risorsa).append("</h1>\n");
-        html.append("  <ul>\n");
+        String base = path.equals("/") ? "" : path;
+        StringBuilder html = new StringBuilder()
+            .append("<!DOCTYPE html><html><head><meta charset=\"utf-8\">")
+            .append("<title>Archivio ").append(path).append("</title></head><body>\n")
+            .append("  <h1>Archivio ").append(path).append("</h1>\n  <ul>\n");
 
-        for (File f : elementi) {
+        for (File f : lista) {
             if (f.isDirectory()) {
                 html.append("    <li><a href=\"").append(base).append("/").append(f.getName())
                     .append("\">").append(f.getName()).append("/</a></li>\n");
             }
         }
 
-        for (File f : elementi) {
+        for (File f : lista) {
             if (f.isFile()) {
                 String nome = f.getName();
-                int punto = nome.lastIndexOf('.');
-                if (punto > 0) {
-                    String soloNome = nome.substring(0, punto);
-                    String ext = nome.substring(punto + 1).toLowerCase();
-                    if (trovaMime(ext) != null) {
-                        html.append("    <li><a href=\"").append(base).append("/").append(soloNome)
-                            .append("\">").append(soloNome).append("</a> (")
+                int dot = nome.lastIndexOf('.');
+                if (dot > 0) {
+                    String senzaEst = nome.substring(0, dot);
+                    String ext = nome.substring(dot + 1).toLowerCase();
+                    if (FORMATI.containsKey(ext)) {
+                        html.append("    <li><a href=\"").append(base).append("/").append(senzaEst)
+                            .append("\">").append(senzaEst).append("</a> (")
                             .append(ext).append(", ").append(f.length()).append(" byte)</li>\n");
                     }
                 }
@@ -267,147 +231,111 @@ public class GestoreClient extends Thread {
         }
 
         html.append("  </ul>\n");
-        if (!risorsa.equals("/")) {
+        if (!path.equals("/")) {
             html.append("  <p><a href=\"/\">Torna all'inizio</a></p>\n");
         }
         html.append("</body></html>");
 
-        byte[] dati = html.toString().getBytes(StandardCharsets.UTF_8);
-        inviaRisposta(out, outStream, 200, "OK", "text/html; charset=utf-8", null, dati, soloHead);
+        rispondi(out, rawOut, 200, "OK", "text/html; charset=utf-8", null, html.toString().getBytes(StandardCharsets.UTF_8), soloHeader);
     }
 
-    private void gestisciScrittura(BufferedReader in, PrintWriter out, OutputStream outStream,
-                                   String risorsa, HashMap<String, String> headers) throws IOException {
-        if (risorsa.equals("/")) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Percorso non valido");
+    private void salva(BufferedReader in, PrintWriter out, OutputStream rawOut,
+                       String path, Map<String, String> header) throws IOException {
+        if (path.equals("/")) {
+            mandaErrore(out, rawOut, 400, "Bad Request", "Percorso non valido");
+            return;
+        }
+        if (!header.containsKey("content-length")) {
+            mandaErrore(out, rawOut, 411, "Length Required", "Content-Length mancante");
             return;
         }
 
-        if (!headers.containsKey("content-length")) {
-            inviaErrore(out, outStream, 411, "Length Required", "Content-Length mancante");
-            return;
-        }
-
-        int lunghezza;
+        int len;
         try {
-            lunghezza = Integer.parseInt(headers.get("content-length"));
-            if (lunghezza < 0) {
-                inviaErrore(out, outStream, 400, "Bad Request", "Content-Length negativo");
-                return;
-            }
+            len = Integer.parseInt(header.get("content-length"));
+            if (len < 0) throw new NumberFormatException();
         } catch (NumberFormatException e) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Content-Length non valido");
+            mandaErrore(out, rawOut, 400, "Bad Request", "Content-Length non valido");
             return;
         }
 
-        if (!headers.containsKey("content-type")) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Content-Type mancante");
+        if (!header.containsKey("content-type")) {
+            mandaErrore(out, rawOut, 400, "Bad Request", "Content-Type mancante");
             return;
         }
 
-        String tipo = pulisciTipo(headers.get("content-type"));
-        String ext = trovaEstensione(tipo);
+        String ext = estensioneDaMime(pulisciMime(header.get("content-type")));
         if (ext == null) {
-            inviaErrore(out, outStream, 415, "Unsupported Media Type", "Tipo file non supportato");
+            mandaErrore(out, rawOut, 415, "Unsupported Media Type", "Formato non supportato");
             return;
         }
 
-        StringBuilder corpo = new StringBuilder();
-        int byteLetti = 0;
-        while (byteLetti < lunghezza) {
+        StringBuilder body = new StringBuilder();
+        int letti = 0;
+        while (letti < len) {
             int c = in.read();
-            if (c == -1) {
-                break;
-            }
-            corpo.append((char) c);
-            byteLetti += String.valueOf((char) c).getBytes(StandardCharsets.UTF_8).length;
+            if (c == -1) break;
+            body.append((char) c);
+            letti += String.valueOf((char) c).getBytes(StandardCharsets.UTF_8).length;
         }
 
-        if (byteLetti < lunghezza) {
-            inviaErrore(out, outStream, 400, "Bad Request", "Contenuto incompleto");
+        if (letti < len) {
+            mandaErrore(out, rawOut, 400, "Bad Request", "Contenuto incompleto");
             return;
         }
 
-        File fileBase = new File(dirDocumenti, risorsa.substring(1));
-        File cartella = fileBase.getParentFile();
-        if (cartella == null || !cartella.isDirectory()) {
-            inviaErrore(out, outStream, 404, "Not Found", "Cartella inesistente");
+        File dest = new File(root, path.substring(1));
+        File dir = dest.getParentFile();
+        if (dir == null || !dir.isDirectory()) {
+            mandaErrore(out, rawOut, 404, "Not Found", "Cartella inesistente");
             return;
         }
 
-        File fileFinale = new File(cartella, fileBase.getName() + "." + ext);
-        boolean esisteva = fileFinale.exists();
+        File fileFinale = new File(dir, dest.getName() + "." + ext);
+        boolean esiste = fileFinale.exists();
 
         try {
-            Files.write(fileFinale.toPath(), corpo.toString().getBytes(StandardCharsets.UTF_8));
-            if (esisteva) {
-                inviaRisposta(out, outStream, 200, "OK", "text/plain; charset=utf-8", null,
-                        "File aggiornato\n".getBytes(StandardCharsets.UTF_8), false);
-            } else {
-                inviaRisposta(out, outStream, 201, "Created", "text/plain; charset=utf-8", null,
-                        "File creato\n".getBytes(StandardCharsets.UTF_8), false);
-            }
+            Files.writeString(fileFinale.toPath(), body.toString(), StandardCharsets.UTF_8);
+            int status = esiste ? 200 : 201;
+            String testoStatus = esiste ? "OK" : "Created";
+            String msg = esiste ? "File aggiornato\n" : "File creato\n";
+            rispondi(out, rawOut, status, testoStatus, "text/plain; charset=utf-8", null, msg.getBytes(StandardCharsets.UTF_8), false);
         } catch (IOException e) {
-            inviaErrore(out, outStream, 500, "Internal Server Error", "Errore salvataggio file");
+            mandaErrore(out, rawOut, 500, "Internal Server Error", "Errore durante il salvataggio");
         }
     }
 
-    private void inviaRisposta(PrintWriter out, OutputStream outStream, int codice, String stato,
-                               String contentType, String lastModified,
-                               byte[] corpo, boolean soloHead) throws IOException {
+    private void rispondi(PrintWriter out, OutputStream rawOut, int codice, String stato,
+                          String mime, String lastMod, byte[] body, boolean soloHeader) throws IOException {
         System.out.println("Risposta: " + codice + " " + stato);
 
-        inviaRiga(out, "HTTP/1.0 " + codice + " " + stato);
+        out.print("HTTP/1.0 " + codice + " " + stato + "\r\n");
         if (codice != 304) {
-            if (contentType != null) {
-                inviaRiga(out, "Content-Type: " + contentType);
-            }
-            inviaRiga(out, "Content-Length: " + corpo.length);
+            if (mime != null) out.print("Content-Type: " + mime + "\r\n");
+            out.print("Content-Length: " + body.length + "\r\n");
         }
-        if (lastModified != null) {
-            inviaRiga(out, "Last-Modified: " + lastModified);
-        }
-        inviaRiga(out, "Connection: close");
-        inviaRiga(out, "");
+        if (lastMod != null) out.print("Last-Modified: " + lastMod + "\r\n");
+        out.print("Connection: close\r\n\r\n");
         out.flush();
 
-        if (!soloHead && corpo.length > 0) {
-            outStream.write(corpo);
-            outStream.flush();
+        if (!soloHeader && body.length > 0) {
+            rawOut.write(body);
+            rawOut.flush();
         }
     }
 
-    private void inviaRiga(PrintWriter out, String testo) {
-        out.print(testo + "\r\n");
+    private void mandaErrore(PrintWriter out, OutputStream rawOut, int codice, String stato, String msg) throws IOException {
+        rispondi(out, rawOut, codice, stato, "text/plain; charset=utf-8", null, (msg + "\n").getBytes(StandardCharsets.UTF_8), false);
     }
 
-    private void inviaErrore(PrintWriter out, OutputStream outStream, int codice, String stato, String msg) throws IOException {
-        byte[] dati = (msg + "\n").getBytes(StandardCharsets.UTF_8);
-        inviaRisposta(out, outStream, codice, stato, "text/plain; charset=utf-8", null, dati, false);
+    private String pulisciMime(String mime) {
+        int sep = mime.indexOf(';');
+        return (sep != -1 ? mime.substring(0, sep) : mime).trim().toLowerCase();
     }
 
-    private String pulisciTipo(String tipo) {
-        int pos = tipo.indexOf(';');
-        if (pos != -1) {
-            tipo = tipo.substring(0, pos);
-        }
-        return tipo.trim().toLowerCase();
-    }
-
-    private String trovaEstensione(String mime) {
-        for (int i = 0; i < TIPI.length; i++) {
-            if (pulisciTipo(TIPI[i][1]).equals(mime)) {
-                return TIPI[i][0];
-            }
-        }
-        return null;
-    }
-
-    private String trovaMime(String estensione) {
-        for (int i = 0; i < TIPI.length; i++) {
-            if (TIPI[i][0].equalsIgnoreCase(estensione)) {
-                return TIPI[i][1];
-            }
+    private String estensioneDaMime(String mime) {
+        for (var entry : FORMATI.entrySet()) {
+            if (pulisciMime(entry.getValue()).equals(mime)) return entry.getKey();
         }
         return null;
     }
