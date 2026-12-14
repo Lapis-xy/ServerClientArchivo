@@ -17,7 +17,7 @@ public class ServerArchivio {
             while (true) {
                 try {
                     Socket socket = serverSocket.accept();
-                    GestoreClient gestore = new GestoreClient(socket, dirDocumenti);
+                    ClientHandler gestore = new GestoreClient(socket, dirDocumenti);
                     gestore.start();
                 } catch (IOException e) {
                     System.err.println("Errore connessione: " + e.getMessage());
