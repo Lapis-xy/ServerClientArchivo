@@ -1,23 +1,30 @@
-package com.example;
-
-
+import java.io.*;
 import java.net.*;
 
-public class Main {
+public class ServerArchivio {
+
+    
+
     public static void main(String[] args) {
-        
-        try (ServerSocket ss = new ServerSocket(3000)){
-                while (true) {   
-                    System.out.println("Client Connesso");
-                    Socket s = ss.accept();
-                    ClientHandler c = new ClientHandler(s);
-                    Thread t = new Thread(c);
-                    t.start();
-                }
-        } catch (Exception e) {
-       
-            System.out.println(e);
+        File dirDocumenti = new File("documenti");
+        if (!dirDocumenti.exists()) {
+            dirDocumenti.mkdir();
         }
 
+        System.out.println("Server avviato sulla porta " + 3000);
+
+        try (ServerSocket serverSocket = new ServerSocket(3000)) {
+            while (true) {
+                try {
+                    Socket socket = serverSocket.accept();
+                    GestoreClient gestore = new GestoreClient(socket, dirDocumenti);
+                    gestore.start();
+                } catch (IOException e) {
+                    System.err.println("Errore connessione: " + e.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            System.err.println("Errore avvio server: " + e.getMessage());
+        }
     }
 }
